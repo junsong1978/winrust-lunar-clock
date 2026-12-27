@@ -1,0 +1,388 @@
+diff --git a/plugins/topbar/build.rs b/plugins/topbar/build.rs
+index eaa8c45..6a328ac 100644
+--- a/plugins/topbar/build.rs
++++ b/plugins/topbar/build.rs
+@@ -1,7 +1,13 @@
+ fn main() {
+     println!("cargo:rerun-if-changed=app.rc");
+     println!("cargo:rerun-if-changed=app.ico");
++    // The icons and window styles are compiled into the exe on every toolchain (windres on GNU).
+     embed_resource::compile("app.rc", embed_resource::NONE).manifest_optional().unwrap();
++    // The release build uses MSVC, whose linker takes /DELAYLOAD. A GNU toolchain has no such flag: there the DLLs
++    // are imported the normal way, which on Windows 11 is fine (all of them ship with the system).
++    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
++        return;
++    }
+     // wlanapi.dll only on first use: Windows Server without the Wireless LAN Service has none, and a missing import
+     // stopped the exe before main (#390). Every Wlan* call asks winrust_common::wlan_api() first.
+     println!("cargo:rustc-link-arg=/DELAYLOAD:wlanapi.dll");
+diff --git a/plugins/topbar/src/geometry.rs b/plugins/topbar/src/geometry.rs
+index 794c465..8eb9b11 100644
+--- a/plugins/topbar/src/geometry.rs
++++ b/plugins/topbar/src/geometry.rs
+@@ -195,7 +195,15 @@ pub(super) fn clock_w() -> i32 {
+         let [f_txt, f_small, _, f_bold] = bar_fonts();
+         let dc = CreateCompatibleDC(null_mut());
+         if mac_dock() {
+-            let w = text_size(dc, f_txt, &mac::clock_line()).0 + 2 * sc(10);
++            // the dock's clock: the big `time • weekday` line, a gap, then the wider of the date and lunar rows (the
++            // two are justified to that column width), with the same air on both sides
++            let (_, _, date, lunar) = mac::clock_parts();
++            let (_, _, f_date, f_lunar) = mac::clock_fonts();
++            let mut col = text_size(dc, f_date, &date).0;
++            if !lunar.is_empty() {
++                col = col.max(text_size(dc, f_lunar, &lunar).0);
++            }
++            let w = mac::big_w(dc) + mac::clock_gap() + col + 2 * mac::clock_pad();
+             DeleteDC(dc);
+             return w;
+         }
+diff --git a/plugins/topbar/src/lunar.rs b/plugins/topbar/src/lunar.rs
+new file mode 100644
+index 0000000..854da69
+--- /dev/null
++++ b/plugins/topbar/src/lunar.rs
+@@ -0,0 +1,195 @@
++//! Chinese lunisolar dates for the calendar flyout.
++//!
++//! Pure: no Windows calls, so the conversion is tested on any host. The table
++//! covers lunar years 1901..=2100 (solar 1901-02-19 ..= 2101-01-28), the same
++//! range as .NET's ChineseLunisolarCalendar.
++
++/// A Chinese lunar date: year, month (1..=12) and day (1..=30).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct LunarDate {
++    pub year: i32,
++    /// Ordinary month number; a leap month shares the number of the month it follows.
++    pub month: u8,
++    pub day: u8,
++    /// True for a leap month (闰月).
++    pub leap: bool,
++}
++
++/// One entry per lunar year 1901..=2100:
++/// bits 0..=3: the leap month follows ordinary month n (0 = no leap month);
++/// bit 4: the leap month has 30 days (else 29);
++/// bits 5..=16: months 1..=12 have 30 days (else 29).
++const LUNAR: [u32; 200] = [
++    0x0ea40, 0x1d4a0, 0x16545, 0x0c960, 0x15360, 0x154d4, 0x0ad40, 0x16b20,
++    0x17542, 0x0ea40, 0x1b4a6, 0x164a0, 0x14960, 0x14975, 0x055a0, 0x0ad60,
++    0x0b6a2, 0x1b520, 0x1d257, 0x1d240, 0x1a4a0, 0x1a5a5, 0x14ac0, 0x056c0,
++    0x15ab4, 0x0da80, 0x1d520, 0x1e942, 0x1d240, 0x0d4c6, 0x0a560, 0x14ae0,
++    0x12ad5, 0x16b40, 0x0da80, 0x0ec33, 0x0e920, 0x16277, 0x15260, 0x0a560,
++    0x0a376, 0x155a0, 0x0ad40, 0x1b4b4, 0x17480, 0x16920, 0x1a962, 0x152a0,
++    0x155a7, 0x0a6c0, 0x155a0, 0x15955, 0x0b640, 0x1b4a0, 0x1d453, 0x1a940,
++    0x0b2a8, 0x152e0, 0x0aac0, 0x0aea6, 0x15aa0, 0x0da40, 0x0eaa4, 0x1d4a0,
++    0x0c940, 0x0c9e3, 0x15360, 0x15b47, 0x0ad40, 0x16d20, 0x17645, 0x16a40,
++    0x164a0, 0x16564, 0x14960, 0x15568, 0x055a0, 0x0ada0, 0x0b536, 0x1b520,
++    0x1b240, 0x1d2a4, 0x1a4a0, 0x1c9aa, 0x14ac0, 0x056c0, 0x05ea6, 0x0daa0,
++    0x1d520, 0x1ea45, 0x1d240, 0x1a4c0, 0x0a5c3, 0x14ae0, 0x15ac8, 0x06b40,
++    0x0daa0, 0x16d25, 0x0e920, 0x0d260, 0x15364, 0x0a560, 0x14b60, 0x155c2,
++    0x0ad40, 0x1baa7, 0x17480, 0x16920, 0x1aa65, 0x152a0, 0x0a5a0, 0x0aba4,
++    0x156a0, 0x17549, 0x0ba40, 0x1b4a0, 0x1d156, 0x1a940, 0x192a0, 0x153c4,
++    0x0aac0, 0x156a0, 0x15b42, 0x0da40, 0x0eca6, 0x0e4a0, 0x0c960, 0x0cae5,
++    0x19560, 0x0ab40, 0x0adc3, 0x16d20, 0x1ea4b, 0x16a40, 0x164a0, 0x1a176,
++    0x14960, 0x09560, 0x05765, 0x0b5a0, 0x16d40, 0x1b542, 0x1b240, 0x1d4a7,
++    0x1a4a0, 0x14aa0, 0x149b5, 0x096c0, 0x0b6a0, 0x0da53, 0x1d920, 0x1f248,
++    0x1d240, 0x1a4c0, 0x0a2d6, 0x14ae0, 0x09ac0, 0x06cb4, 0x0eaa0, 0x0e920,
++    0x0e963, 0x0d260, 0x15567, 0x0a560, 0x14b60, 0x15745, 0x0ad40, 0x16ca0,
++    0x17544, 0x16940, 0x1b2a8, 0x152a0, 0x0a5a0, 0x0ada6, 0x156a0, 0x0b540,
++    0x0baa4, 0x1b4a0, 0x1a940, 0x1c9a3, 0x192c0, 0x199c7, 0x0aac0, 0x156a0,
++    0x15a55, 0x0da40, 0x1d4a0, 0x0e544, 0x0d160, 0x0d2e8, 0x09560, 0x0ab60,
++    0x0aad6, 0x16d40, 0x0ea40, 0x172a4, 0x168a0, 0x15160, 0x149e2, 0x09560,
++];
++
++fn leap_after(info: u32) -> u8 { (info & 0xf) as u8 }
++
++fn leap_days(info: u32) -> u32 { if info & 0x10 != 0 { 30 } else { 29 } }
++
++fn month_days(info: u32, m: u8) -> u32 {
++    if info & (1 << (4 + m as u32)) != 0 { 30 } else { 29 }
++}
++
++fn year_days(info: u32) -> u32 {
++    let mut n = if leap_after(info) != 0 { leap_days(info) } else { 0 };
++    for m in 1..=12 { n += month_days(info, m); }
++    n
++}
++
++/// Days since 1970-01-01 in the proleptic Gregorian calendar.
++pub(crate) fn days_from_civil(y: i32, m: u32, d: u32) -> i32 {
++    let y = y - if m <= 2 { 1 } else { 0 };
++    let era = (if y >= 0 { y } else { y - 399 }) / 400;
++    let yoe = (y - era * 400) as u32;
++    let mp = if m > 2 { m - 3 } else { m + 9 };
++    let doy = (153 * mp + 2) / 5 + d - 1;
++    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++    era * 146_097 + doe as i32 - 719_468
++}
++
++/// Lunar date of a solar date, or None outside 1901-02-19 ..= 2101-01-28.
++pub(crate) fn from_solar(y: i32, m: u32, d: u32) -> Option<LunarDate> {
++    let mut days = days_from_civil(y, m, d) - days_from_civil(1901, 2, 19);
++    if days < 0 { return None; }
++    for (i, &info) in LUNAR.iter().enumerate() {
++        let yd = year_days(info) as i32;
++        if days >= yd { days -= yd; continue; }
++        let year = 1901 + i as i32;
++        let leap = leap_after(info);
++        for m in 1..=12u8 {
++            let len = month_days(info, m) as i32;
++            if days < len {
++                return Some(LunarDate { year, month: m, day: days as u8 + 1, leap: false });
++            }
++            days -= len;
++            if leap == m {
++                let len = leap_days(info) as i32;
++                if days < len {
++                    return Some(LunarDate { year, month: m, day: days as u8 + 1, leap: true });
++                }
++                days -= len;
++            }
++        }
++        return None; // unreachable: year_days counts exactly these months
++    }
++    None
++}
++
++const MONTH_NAMES: [&str; 12] = ["正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "冬", "腊"];
++const MONTH_NAMES_TW: [&str; 12] = ["正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "冬", "臘"];
++const DAY_NAMES: [&str; 30] = [
++    "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
++    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
++    "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十",
++];
++
++/// "正月", "冬月", "闰六月" — Chinese or Traditional Chinese characters.
++fn month_label(l: &LunarDate, traditional: bool) -> String {
++    let names = if traditional { &MONTH_NAMES_TW } else { &MONTH_NAMES };
++    let leap = if l.leap { if traditional { "閏" } else { "闰" } } else { "" };
++    format!("{}{}月", leap, names[l.month as usize - 1])
++}
++
++/// What a calendar cell shows under its solar day: the month name on the
++/// first day of a lunar month, otherwise the lunar day ("初二", "廿三").
++pub(crate) fn cell_label(l: &LunarDate, traditional: bool) -> String {
++    if l.day == 1 { month_label(l, traditional) } else { DAY_NAMES[l.day as usize - 1].to_string() }
++}
++
++/// The whole date, for the calendar header: "农历冬月十三" / "農曆冬月十三".
++pub(crate) fn full_label(l: &LunarDate, traditional: bool) -> String {
++    let prefix = if traditional { "農曆" } else { "农历" };
++    format!("{}{}{}", prefix, month_label(l, traditional), DAY_NAMES[l.day as usize - 1])
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn day(y: i32, m: u32, d: u32) -> LunarDate { from_solar(y, m, d).unwrap() }
++
++    #[test]
++    fn epoch_and_range() {
++        assert_eq!(days_from_civil(1970, 1, 1), 0);
++        assert_eq!(day(1901, 2, 19), LunarDate { year: 1901, month: 1, day: 1, leap: false });
++        assert_eq!(from_solar(1901, 2, 18), None);
++        assert_eq!(day(2101, 1, 28), LunarDate { year: 2100, month: 12, day: 29, leap: false });
++        assert_eq!(from_solar(2101, 1, 29), None);
++        let total: u32 = LUNAR.iter().map(|&i| year_days(i)).sum();
++        assert_eq!(total as i32, days_from_civil(2101, 1, 29) - days_from_civil(1901, 2, 19));
++    }
++
++    #[test]
++    fn known_dates_match_dotnet() {
++        assert_eq!(day(2024, 2, 9), LunarDate { year: 2023, month: 12, day: 30, leap: false });
++        assert_eq!(day(2024, 2, 10), LunarDate { year: 2024, month: 1, day: 1, leap: false });
++        assert_eq!(day(2025, 1, 29), LunarDate { year: 2025, month: 1, day: 1, leap: false });
++        assert_eq!(day(2025, 6, 25), LunarDate { year: 2025, month: 6, day: 1, leap: false });
++        assert_eq!(day(2025, 7, 24), LunarDate { year: 2025, month: 6, day: 30, leap: false });
++        assert_eq!(day(2025, 7, 25), LunarDate { year: 2025, month: 6, day: 1, leap: true });
++        assert_eq!(day(2025, 8, 23), LunarDate { year: 2025, month: 7, day: 1, leap: false });
++        assert_eq!(day(2026, 2, 16), LunarDate { year: 2025, month: 12, day: 29, leap: false });
++        assert_eq!(day(2026, 2, 17), LunarDate { year: 2026, month: 1, day: 1, leap: false });
++        assert_eq!(day(2026, 12, 21), LunarDate { year: 2026, month: 11, day: 13, leap: false });
++        assert_eq!(day(2023, 3, 22), LunarDate { year: 2023, month: 2, day: 1, leap: true });
++        assert_eq!(day(2020, 5, 23), LunarDate { year: 2020, month: 4, day: 1, leap: true });
++        assert_eq!(day(2033, 12, 21), LunarDate { year: 2033, month: 11, day: 30, leap: false });
++        assert_eq!(day(2033, 12, 22), LunarDate { year: 2033, month: 11, day: 1, leap: true });
++    }
++
++    #[test]
++    fn labels() {
++        let d = day(2026, 12, 21);
++        assert_eq!(cell_label(&d, false), "十三");
++        assert_eq!(full_label(&d, false), "农历冬月十三");
++        assert_eq!(full_label(&d, true), "農曆冬月十三");
++        assert_eq!(cell_label(&day(2026, 2, 17), false), "正月");
++        assert_eq!(cell_label(&day(2025, 7, 25), false), "闰六月");
++        assert_eq!(cell_label(&day(2025, 7, 25), true), "閏六月");
++        assert_eq!(cell_label(&day(2024, 2, 9), false), "三十");
++        assert_eq!(month_label(&day(2024, 12, 31), true), "臘月");
++    }
++
++    #[test]
++    fn consecutive_solar_days_move_one_lunar_day() {
++        let mut y = 1901;
++        let mut m = 2u32;
++        let mut d = 19u32;
++        let mut prev = day(y, m, d);
++        while (y, m, d) != (2101, 1, 28) {
++            d += 1;
++            let dim = match m { 2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29, 2 => 28, 4 | 6 | 9 | 11 => 30, _ => 31 };
++            if d > dim { d = 1; m += 1; if m > 12 { m = 1; y += 1; } }
++            let cur = day(y, m, d);
++            let same = cur.year == prev.year && cur.month == prev.month && cur.leap == prev.leap;
++            if same { assert_eq!(cur.day, prev.day + 1, "at {}-{}-{}", y, m, d); }
++            else { assert_eq!(cur.day, 1, "at {}-{}-{}", y, m, d); }
++            prev = cur;
++        }
++    }
++}
+diff --git a/plugins/topbar/src/mac.rs b/plugins/topbar/src/mac.rs
+index b795c46..26f48c8 100644
+--- a/plugins/topbar/src/mac.rs
++++ b/plugins/topbar/src/mac.rs
+@@ -858,13 +858,91 @@ pub(crate) unsafe fn label(i: i32) -> String {
+     }
+ }
+ 
+-/// The time and the date on one line.
+-pub(crate) unsafe fn clock_line() -> String {
++thread_local! {
++    // the clock's fonts (big time+weekday line, its heavier bullet, date row, lunar row) and the key they were made for
++    static CLOCK_FONTS: Cell<(u64, HFONT, HFONT, HFONT, HFONT)> = const { Cell::new((0, null_mut(), null_mut(), null_mut(), null_mut())) };
++}
++
++/// The bullet between the time and the weekday on the clock's big line.
++pub(crate) const CLOCK_DOT: &str = "\u{2022}";
++/// The air on both sides of the Oxid clock's content, the gap between its two columns, and the air around the bullet.
++pub(crate) fn clock_pad() -> i32 { sc(10) }
++pub(crate) fn clock_gap() -> i32 { sc(8) }
++pub(crate) fn clock_dot_air() -> i32 { sc(5) }
++
++/// The Oxid clock's parts: the time (`10:24`) and its weekday (`周日`) of the big line, then the date (`2026/12/27`)
++/// over the lunar date (`农历冬月十九`) beside it; the lunar row is empty when the lunar date is unknown.
++pub(crate) unsafe fn clock_parts() -> (String, String, String, String) {
+     let mut t: SYSTEMTIME = zeroed();
+     GetLocalTime(&mut t);
+-    let mut b = [0u16; 40];
+-    let n = GetDateFormatW(0x0400, 0, &t, wide("ddd d").as_ptr(), b.as_mut_ptr(), 40).max(1) as usize - 1;
+-    format!("{}  \u{2022}  {}", clock_texts().0, String::from_utf16_lossy(&b[..n]))
++    let fmt = |pic: &str| {
++        let mut b = [0u16; 40];
++        let n = GetDateFormatW(0x0400, 0, &t, wide(pic).as_ptr(), b.as_mut_ptr(), 40).max(1) as usize - 1;
++        String::from_utf16_lossy(&b[..n])
++    };
++    let lunar = lunar::from_solar(t.wYear as i32, t.wMonth as u32, t.wDay as u32).map(|l| lunar::full_label(&l, false)).unwrap_or_default();
++    (clock_texts().0, fmt("ddd"), fmt("yyyy/M/d"), lunar)
++}
++
++/// Width of the clock's big line `time • weekday` in the fonts it is painted with (the bullet in its own heavier font).
++pub(crate) unsafe fn big_w(dc: HDC) -> i32 {
++    let (time, week, _, _) = clock_parts();
++    let (f_big, f_dot, _, _) = clock_fonts();
++    text_size(dc, f_big, &time).0 + clock_dot_air() + text_size(dc, f_dot, CLOCK_DOT).0 + clock_dot_air() + text_size(dc, f_big, &week).0
++}
++
++/// The clock's fonts: the big time+weekday line (17 px at a 51 px dock) with its bullet at 10 px semibold (a small
++/// bold separator dot, never louder than the text), and the two small rows beside it (13 px date, 12 px lunar). Made
++/// again only when the dock height, scale or face changes.
++pub(crate) unsafe fn clock_fonts() -> (HFONT, HFONT, HFONT, HFONT) {
++    let h = sizes().1;
++    let big_px = (h * 0.333).round().max(9.0);
++    let dot_px = (h * 0.196).round().max(7.0);
++    let date_px = (h * 0.255).round().max(8.0);
++    let lunar_px = (h * 0.235).round().max(7.0);
++    let scale = SCALE.get();
++    let mut hsh = std::collections::hash_map::DefaultHasher::new();
++    std::hash::Hash::hash(&(big_px.to_bits(), dot_px.to_bits(), date_px.to_bits(), lunar_px.to_bits(), scale.to_bits(), ui_face()), &mut hsh);
++    let key = std::hash::Hasher::finish(&hsh) | 1;
++    let (k, a, b, c, d) = CLOCK_FONTS.with(|cell| cell.get());
++    if k == key && !a.is_null() && !b.is_null() && !c.is_null() && !d.is_null() {
++        return (a, b, c, d);
++    }
++    for f in [a, b, c, d] {
++        if !f.is_null() {
++            DeleteObject(f);
++        }
++    }
++    let face = wide(ui_face());
++    let mk = |px: f32, weight: i32| CreateFontW(-((px * scale).round() as i32).max(1), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
++    let f = (mk(big_px, 600), mk(dot_px, 600), mk(date_px, 600), mk(lunar_px, 400));
++    CLOCK_FONTS.with(|cell| cell.set((key, f.0, f.1, f.2, f.3)));
++    f
++}
++
++/// Draws `s` justified (分散对齐) on one row: the characters spread so the first starts at the row's left edge and the
++/// last ends at its right edge, every gap stretched by the same share of the spare width.
++unsafe fn justified(dc: HDC, s: &str, f: HFONT, row: RECT, c: u32) {
++    let chars: Vec<char> = s.chars().collect();
++    let ws: Vec<i32> = chars.iter().map(|ch| text_size(dc, f, &ch.to_string()).0).collect();
++    let sum: i32 = ws.iter().sum();
++    let width = row.right - row.left;
++    if chars.len() < 2 || sum >= width {
++        // one glyph, or the row already fills its column: nothing to spread
++        SelectObject(dc, f);
++        text(dc, s, row, c, DT_LEFT);
++        return;
++    }
++    SetTextColor(dc, c);
++    let gaps = chars.len() as i32 - 1;
++    let extra = width - sum;
++    let mut x = row.left;
++    for (i, ch) in chars.iter().enumerate() {
++        let w = wide(&ch.to_string());
++        let mut r = RECT { left: x, top: row.top, right: x + ws[i] + 1, bottom: row.bottom };
++        DrawTextW(dc, w.as_ptr(), w.len() as i32 - 1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT);
++        x += ws[i] + (extra * (i as i32 + 1) / gaps - extra * i as i32 / gaps);
++    }
+ }
+ 
+ /// Paints the bar over its glass.
+@@ -1053,11 +1131,31 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+             text(dc, &s, RECT { left: px as i32, top: b.top, right: (px + pw) as i32, bottom: b.bottom }, rgb(255, 255, 255), DT_CENTER);
+         }
+     }
+-    // the clock: the time and the date on one line
++    // the clock: the time, a heavier bullet and the weekday as one big line, the date over the lunar date beside it
++    // in two small rows justified (分散对齐) to one column; the big line stands centred on the two rows as a block,
++    // its air above equal to its air below
+     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
+     wash(dc, cb, lit(CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only()), sc(8));
+-    SelectObject(dc, f_txt);
+-    text(dc, &clock_line(), cb, ink, DT_CENTER);
++    let (time, week, date, lunar) = clock_parts();
++    let (f_big, f_dot, f_date, f_lunar) = clock_fonts();
++    let (pad, gap, air) = (clock_pad(), clock_gap(), clock_dot_air());
++    let mid = (cb.top + cb.bottom) / 2;
++    let (wt, wd, ww) = (text_size(dc, f_big, &time).0, text_size(dc, f_dot, CLOCK_DOT).0, text_size(dc, f_big, &week).0);
++    let (col_l, col_r) = (cb.left + pad + wt + air + wd + air + ww + gap, cb.right - pad); // date/lunar column: the wider row
++    let big_row = |x: i32, w: i32| RECT { left: x, top: cb.top, right: x + w + sc(2), bottom: cb.bottom };
++    let x0 = cb.left + pad;
++    SelectObject(dc, f_big);
++    text(dc, &time, big_row(x0, wt), ink, DT_LEFT);
++    SelectObject(dc, f_dot);
++    text(dc, CLOCK_DOT, big_row(x0 + wt + air, wd), ink, DT_LEFT);
++    SelectObject(dc, f_big);
++    text(dc, &week, big_row(x0 + wt + air + wd + air, ww), ink, DT_LEFT);
++    if lunar.is_empty() {
++        justified(dc, &date, f_date, RECT { left: col_l, top: cb.top, right: col_r, bottom: cb.bottom }, ink);
++    } else {
++        justified(dc, &date, f_date, RECT { left: col_l, top: cb.top, right: col_r, bottom: mid }, ink);
++        justified(dc, &lunar, f_lunar, RECT { left: col_l, top: mid, right: col_r, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35));
++    }
+ }
+ 
+ /// The bar's corner radius for a bar `h` px tall (the roundness setting: nearly square .. capsule).
+diff --git a/plugins/topbar/src/main.rs b/plugins/topbar/src/main.rs
+index 95551ca..282d682 100644
+--- a/plugins/topbar/src/main.rs
++++ b/plugins/topbar/src/main.rs
+@@ -30,6 +30,7 @@ mod alt_order; // Alt+Tab order: normal windows before always-on-top overlays
+ mod slider; // the sliders' arithmetic, kept pure so it can be tested without Windows
+ mod file_manager;
+ mod mac; // the macOS style's dock
++mod lunar; // the Chinese lunar date on the dock's clock
+ mod liquid; // its Liquid Glass, drawn by rust-glass
+ mod fade; // the glass going over from one look to the next, pure
+ mod quick;
